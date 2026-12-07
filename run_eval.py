@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from review_eval.datasets import load_cases
+from review_eval.evidence import EvidenceResolver
 from review_eval.fixcheck import FixSummary, TestRunner, baseline_outcomes, check_system
+from review_eval.labels import load_labels
 from review_eval.linters import run_linters
 from review_eval.llm import LLMSettings, OllamaClient
 from review_eval.metrics import Metrics, compute_metrics, prf
@@ -31,6 +33,8 @@ from review_eval.pipeline import ALL_SYSTEMS, RawResults, run_llm_stages, score
 from review_eval.prompts import load_prompt
 from review_eval.report import (
     ReportData,
+    judge_agreement,
+    match_evidence_summary,
     missed_bugs,
     render_html,
     render_markdown,
@@ -42,6 +46,7 @@ ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "runs"
 CACHE = ROOT / ".cache" / "llm"
 PROMPT_NAMES = ("reviewer", "baseline_plain", "verifier")
+JUDGE_PROMPT = "judge"
 FIX_SYSTEMS = ("llm_plain", "llm_reviewer", "llm_verified", "pipeline")
 CSV_FIELDS = ["case_id", "dataset", "case_kind", "file", "line_start", "line_end", "category", "severity",
               "source", "confidence", "explanation", "label"]
@@ -87,6 +92,36 @@ def save_unmatched(run_dir: Path, cases: list[Case], scored: dict[str, list[Case
                     })
 
 
+def _has_manual_labels(run_dir: Path) -> bool:
+    for path in run_dir.glob("unmatched_*.csv"):
+        with path.open(encoding="utf-8") as fh:
+            if any(r.get("label", "").strip() for r in csv.DictReader(fh)):
+                return True
+    return False
+
+
+def build_resolver(
+    cfg: dict[str, Any], run_dir: Path, use_judge: bool = True
+) -> tuple[EvidenceResolver, dict[str, Any]]:
+    """Evidence for strict matching: stored labels, single-fix tests and the judge model."""
+    labels = load_labels()
+    fx = cfg["fixcheck"]
+    runner = TestRunner(run_dir / "work" / "pair_tests", fx["per_test_timeout_s"], fx["per_program_timeout_s"])
+    resolver = EvidenceResolver(labels=labels, runner=runner)
+    jcfg = dict(cfg.get("judge", {}))
+    info: dict[str, Any] = {"labels": len(labels), "judge": None}
+    if use_judge and jcfg.pop("enabled", False):
+        settings = LLMSettings(host=cfg["llm"]["host"], think=None, **jcfg)
+        client = OllamaClient(settings, cache_dir=CACHE, log_path=run_dir / "llm_calls.jsonl")
+        client.check_ready()
+        prompt = load_prompt(JUDGE_PROMPT)
+        resolver.judge_client, resolver.judge_prompt = client, prompt
+        info["judge"] = {"model": settings.model, "prompt_sha256": prompt.sha256}
+    else:
+        log("  No judge: pairs without a label or a passing fix stay unresolved and don't count as found.")
+    return resolver, info
+
+
 def adjusted_precision(run_dir: Path, metrics: dict[str, Metrics]) -> dict[str, dict[str, Any]]:
     """Use the `label` column (real / noise) of unmatched_<system>.csv, if anyone filled it in."""
     out: dict[str, dict[str, Any]] = {}
@@ -113,14 +148,17 @@ def load_calls(path: Path) -> list[LLMCall]:
 
 
 def write_reports(run_dir: Path, cases: list[Case], raw: RawResults, meta: dict[str, Any],
-                  fixcheck: dict[str, FixSummary], line_tolerance: int, price_in: float, price_out: float) -> None:
-    scored = score(cases, raw, line_tolerance)
+                  fixcheck: dict[str, FixSummary], line_tolerance: int, price_in: float, price_out: float,
+                  resolver: EvidenceResolver) -> None:
+    log("Scoring: checking that findings near each known bug describe it")
+    scored = score(cases, raw, line_tolerance, resolver)
     metrics = {s: compute_metrics(cases, r) for s, r in scored.items()}
+    location_metrics = {s: compute_metrics(cases, r, location=True) for s, r in scored.items()}
     (run_dir / "findings").mkdir(exist_ok=True)
     for system, results in scored.items():
         (run_dir / "findings" / f"{system}.json").write_text(
             json.dumps([r.model_dump(mode="json") for r in results], indent=1), encoding="utf-8")
-    if not any(run_dir.glob("unmatched_*.csv")):
+    if not _has_manual_labels(run_dir):
         save_unmatched(run_dir, cases, scored)
     systems = [s for s in ALL_SYSTEMS if s in scored]
     calls = load_calls(run_dir / "llm_calls.jsonl")
@@ -134,9 +172,14 @@ def write_reports(run_dir: Path, cases: list[Case], raw: RawResults, meta: dict[
         if "llm_reviewer" in scored else {},
         missed={s: missed_bugs(cases, scored[s]) for s in ("pipeline", "llm_plain", "linters") if s in scored},
         adjusted_precision=adjusted_precision(run_dir, metrics),
+        location_metrics=location_metrics,
+        evidence=match_evidence_summary(scored),
+        judge_agreement=judge_agreement(scored),
     )
     (run_dir / "scores.json").write_text(
-        json.dumps({s: m.model_dump(mode="json") for s, m in metrics.items()}, indent=1), encoding="utf-8")
+        json.dumps({"strict": {s: m.model_dump(mode="json") for s, m in metrics.items()},
+                    "location_only": {s: m.model_dump(mode="json") for s, m in location_metrics.items()}},
+                   indent=1), encoding="utf-8")
     (run_dir / "report.md").write_text(render_markdown(data), encoding="utf-8")
     (run_dir / "dashboard.html").write_text(render_html(data), encoding="utf-8")
 
@@ -167,8 +210,9 @@ def rescore(run_dir: Path, cfg: dict[str, Any]) -> None:
         linter_seconds=payload["linter_seconds"],
     )
     fixcheck = {s: FixSummary.model_validate(f) for s, f in payload["fixcheck"].items()}
+    resolver, meta["scoring"] = build_resolver(cfg, run_dir)
     write_reports(run_dir, cases, raw, meta, fixcheck, cfg["scoring"]["line_tolerance"],
-                  cfg["cost"]["input_usd_per_mtok"], cfg["cost"]["output_usd_per_mtok"])
+                  cfg["cost"]["input_usd_per_mtok"], cfg["cost"]["output_usd_per_mtok"], resolver)
     log(f"Re-scored {run_dir}. See report.md and dashboard.html.")
 
 
@@ -234,7 +278,7 @@ def main() -> None:
         run_llm_stages(cases, client, prompts, cfg["scoring"]["evidence_window"], raw, log)
 
     fixcheck: dict[str, FixSummary] = {}
-    scored = score(cases, raw, tol)
+    scored = score(cases, raw, tol)  # only the findings are needed here, not the matches
     if not args.skip_fixcheck and any(s in scored for s in FIX_SYSTEMS):
         log("Fix safety check: applying suggested fixes and running tests")
         fx = cfg["fixcheck"]
@@ -248,9 +292,10 @@ def main() -> None:
                 log(f"  {system}: fixed {f.bugs_fixed}/{f.bugs_total}, new failing tests {f.new_failing_tests}, "
                     f"clean programs broken {f.clean_cases_broken}/{f.clean_cases}")
 
+    resolver, meta["scoring"] = build_resolver(cfg, run_dir, use_judge=not args.skip_llm)
     save_results(run_dir, cases, raw, meta, fixcheck)
     write_reports(run_dir, cases, raw, meta, fixcheck, tol,
-                  cfg["cost"]["input_usd_per_mtok"], cfg["cost"]["output_usd_per_mtok"])
+                  cfg["cost"]["input_usd_per_mtok"], cfg["cost"]["output_usd_per_mtok"], resolver)
     log(f"Done in {(datetime.now() - started).total_seconds() / 60:.1f} min. Report: {run_dir / 'report.md'}")
     log(f"Dashboard: {run_dir / 'dashboard.html'}")
 

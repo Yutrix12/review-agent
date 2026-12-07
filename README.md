@@ -66,21 +66,39 @@ The last check is done in code, not taken on the model's word.
 
 These come from the first and only test-split run so far: `python run_eval.py --seed 42`, run `20261206-124012_test_seed42`. The prompts were frozen on the dev split before it started. It covered 69 cases with 38 known bugs (30 QuixBugs, 8 reviewbench) and 32 clean cases. The ranges in brackets are 95% intervals.
 
-| System | Bugs found | False positives | Precision | Recall | F1 | Clean cases flagged |
+### How a bug counts as found
+
+The first version of this README counted a bug as found when a finding landed within 3 lines of it with a compatible category. That rule turned out to credit findings that point at the right line but describe a different problem. Example from the dev split: for `pascal`, the bug is the inner `range(0, r)`, and the reviewer was credited for complaining about the outer loop two lines up.
+
+The scorer now uses a strict rule. A finding still has to be within 3 lines of the bug, and something also has to show that it describes that bug. In order of strength:
+
+1. A stored label for that exact finding/bug pair (`datasets/labels/match_labels.jsonl`).
+2. The finding's own fix, applied alone, makes all of the program's tests pass.
+3. A judge model (`llama3.1:8b`, a different family from the reviewer) compares the finding with the bug's description.
+
+All 102 finding/bug pairs near a known bug in the dev and test runs are labelled, so every number below rests on labels. **The labels were written by Claude (claude-opus-5-5), not by a person.** Each has a one-line reason in the file, so they can be checked. The judge agreed with the labels on 66 of the 78 test pairs (Cohen's kappa 0.60). That isn't good enough to let it decide new pairs on its own yet, so the report flags any pair only the judge decided. Both scores are in every report.
+
+### Accuracy
+
+| System | Bugs found (strict) | Bugs found (old location rule) | False positives (strict) | Precision (strict) | Recall (strict) | Clean cases flagged |
 |---|---|---|---|---|---|---|
-| Linters only | 1 | 10 | 9% (2–38) | 3% (0–13) | 4% | 2/32 |
-| Plain LLM prompt | 25 | 124 | 17% (12–24) | 66% (50–79) | 27% | 32/32 |
-| LLM reviewer, before verifier | 22 | 74 | 23% (16–32) | 58% (42–72) | 33% | 29/32 |
-| LLM reviewer + verifier | 9 | 15 | 38% (21–57) | 24% (13–39) | 29% | 8/32 |
-| Full pipeline | 10 | 25 | 29% (16–45) | 26% (15–42) | 27% | 9/32 |
+| Linters only | 1 | 1 | 10 | 9% (2–38) | 3% (0–13) | 2/32 |
+| Plain LLM prompt | 10 | 25 | 139 | 7% (4–12) | 26% (15–42) | 32/32 |
+| LLM reviewer, before verifier | 9 | 22 | 87 | 9% (5–17) | 24% (13–39) | 29/32 |
+| LLM reviewer + verifier | 7 | 9 | 17 | 29% (15–49) | 18% (9–33) | 8/32 |
+| Full pipeline | 8 | 10 | 27 | 23% (12–39) | 21% (11–36) | 9/32 |
 
-I hoped the pipeline would find every known bug and that its fixes would leave the code with fewer problems, not more. With `qwen3:8b` it does neither.
+The old rule overstated recall by more than half. With `qwen3:8b` the reviewer really finds about a quarter of the known bugs, not 58%. Of the 22 "bugs found" it was credited with before, 15 were findings that sat on or near the buggy line but described something else. (The strict rule also credits 2 that the old rule missed because the category names didn't line up.)
 
-The verifier works as a noise filter, but it throws out most of the real bugs along with the noise. It dropped 73 of the reviewer's 96 findings. False positives fell from 74 to 15, and the clean programs flagged fell from 29 to 8. But bugs found also fell from 22 to 9. The precision gain is inside the overlap of the intervals; the recall loss is not. It kept 3 of the 4 swapped-argument bugs but dropped every wrong-operator and wrong-return-value bug the reviewer had found. The dev split showed the same pattern (8 bugs found before the verifier, 3 after), so it isn't something I tuned into the prompts.
+This changes the verdict on the verifier. Under the old rule it looked as if the verifier threw out most real bugs (22 found before it, 9 after). Under the strict rule it drops 2 of 9 real ones while cutting false positives from 87 to 17. Most of what it "lost" before were findings that were never right. It is a useful filter, but the reviewer underneath it finds too little.
 
-The plain one-line prompt found the most bugs. It also flagged all 32 clean programs. The linters found exactly one bug, the `pickle.loads` on a cookie (bandit B301), and that bug is the only reason the full pipeline scores one more than the verifier alone.
+The plain one-line prompt still flags all 32 clean programs. The earlier README said its 73% QuixBugs recall suggested it had memorised QuixBugs. Under the strict rule that recall is 20% (6/30), about the same as the reviewer's, so there is no sign of memorisation in these numbers. On reviewbench, which the model can't have seen during training, the full pipeline found 3 of 8 bugs. Eight bugs is too few to read much into that.
 
-The fix check is the weakest part of the results:
+The linters found exactly one bug, the `pickle.loads` on a cookie (bandit B301), and that bug is the only reason the full pipeline scores one more than the verifier alone.
+
+### Fixes
+
+The fix check doesn't depend on matching, so these numbers are unchanged:
 
 | System | Bugs fixed (all tests pass) | Bugs with a fix applied | Clean programs broken by its fixes |
 |---|---|---|---|
@@ -88,11 +106,9 @@ The fix check is the weakest part of the results:
 | LLM reviewer, before verifier | 6/30 | 28/30 | 16/30 |
 | LLM reviewer + verifier | 3/30 | 10/30 | 6/30 |
 
-Even when the reviewer points at the right line, its fix usually doesn't make the tests pass. Without the verifier, the "fixes" for false positives broke about half of the correct programs. The verifier cuts that to 6, mostly by suggesting fewer fixes at all.
+Even when the reviewer has the right diagnosis, its fix usually doesn't make the tests pass. Without the verifier, the "fixes" for false positives broke about half of the correct programs. The verifier cuts that to 6, mostly by suggesting fewer fixes at all.
 
-On reviewbench, which the model can't have seen during training, the full pipeline found 4 of 8 bugs with 4 false positives. On QuixBugs it found 6 of 30. The plain prompt goes the other way: 73% recall on QuixBugs and 38% on reviewbench, which fits it having memorised QuixBugs. Eight bugs is too few to read much into either number.
-
-These precision figures are strict. Nobody has labelled the `unmatched_*.csv` files yet, so any real issue that isn't in the bug lists counts as a false positive. The full numbers, the per-category table and the list of missed bugs are in that run's `report.md`; `runs/` isn't checked in.
+Precision is strict in a second sense too. Nobody has labelled the `unmatched_*.csv` files, so a real issue that isn't in the bug lists counts as a false positive. The full numbers, every finding/bug pair with its verdict and reason, and the list of missed bugs are in that run's `report.md`; `runs/` isn't checked in.
 
 ## Reading the results
 
@@ -109,8 +125,9 @@ Each run writes to `runs/<timestamp>_<split>_seed<seed>/`:
 
 How the numbers are counted:
 
-- A finding is a true positive if it's in the same file, within ±3 lines of a known bug, and has a compatible category. Each bug can be matched once; a second finding on the same bug is a false positive. The matcher comes from reviewbench and is unchanged.
-- Compatible categories are listed in [review_eval/matching.py](review_eval/matching.py). The main allowance is that a "logic_error" finding can match any of the specific logic-bug types (off-by-one, wrong operator, wrong variable, swapped arguments, wrong return value, missing condition). It never matches a security bug.
+- A finding is a true positive if it's in the same file, within ±3 lines of a known bug, and is shown to describe that bug: by a stored label, by its own fix making the tests pass, or by the judge ([review_eval/evidence.py](review_eval/evidence.py)). Categories aren't used, because tools name them differently. Each bug can be matched once; a second finding on the same bug is a false positive.
+- The old location-only rule (from reviewbench: same place and a compatible category, whatever the finding says) is still computed and shown next to the strict one for comparison. Its compatible categories are listed in [review_eval/matching.py](review_eval/matching.py).
+- To label new pairs, add lines to `datasets/labels/match_labels.jsonl`; the report lists every pair near a bug with the judge's verdict and reason, and which ones no label covers. Labels are keyed by a hash of the case, the bug, the finding's place and its text, so a label is reused when the same finding comes back and stops applying when the reviewer says something different.
 - Within each system, findings on the same spot with a compatible category are merged before scoring, so the pipeline isn't rewarded for combining two sources.
 - Precision and recall come with 95% Wilson intervals. With 38 bugs in the test split, one bug is about 2.6 points of recall, so the intervals are wide. Treat small differences between systems as noise.
 - The fix check (QuixBugs only) applies a system's suggested fixes to a copy of each program and runs that program's tests. A bug counts as fixed when all its tests pass afterwards. A test that passed before and fails afterwards is a new failure. A fix applied to a clean program is a fix for a false positive; if a test then fails, the "fix" broke working code.

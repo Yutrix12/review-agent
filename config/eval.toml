@@ -21,3 +21,14 @@ per_program_timeout_s = 90
 # Local model: no per-token price. Fill these in if an API model is added later.
 input_usd_per_mtok = 0.0
 output_usd_per_mtok = 0.0
+
+[judge]
+# Decides whether a finding near a known bug describes that bug (strict scoring).
+# A different model family from the reviewer, so the reviewer's model doesn't grade itself.
+enabled = true
+model = "llama3.1:8b"
+temperature = 0.0
+num_ctx = 8192
+num_predict = 512
+timeout_s = 300
+seed = 42               # fixed, independent of the run's seed, so verdicts are comparable across runs

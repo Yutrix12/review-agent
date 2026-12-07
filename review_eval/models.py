@@ -136,22 +136,51 @@ class Verification(BaseModel):
 Finding.model_rebuild()
 
 
+DefectVerdict = Literal["same", "partial", "different", "unknown"]
+EvidenceSource = Literal["label", "test", "judge", "none"]
+
+
+class MatchEvidence(BaseModel):
+    """Whether a finding near a known bug describes that bug, and what says so.
+
+    `verdict` is the deciding one: a stored label if there is one, else a passing
+    single-fix test, else the judge. The judge's and the test's own results are kept
+    even when a label decides, so their agreement with the labels can be measured.
+    """
+
+    source: EvidenceSource
+    verdict: DefectVerdict
+    reason: str = ""
+    judge_verdict: DefectVerdict | None = None
+    judge_reason: str = ""
+    test_fixed: bool | None = None  # None: no fix, fix not appliable, or no tests
+
+
 class Match(BaseModel):
     finding_index: int
     issue_index: int
+    evidence: MatchEvidence | None = None
 
 
 CaseStatus = Literal["ok", "error"]
 
 
 class CaseResult(BaseModel):
-    """What one system reported for one case, and how it was matched."""
+    """What one system reported for one case, and how it was matched.
+
+    `matches` is the strict result: near the bug and shown to describe it.
+    `location_matches` is the old rule (right file, within the line tolerance, compatible
+    category), kept for comparison. `candidates` is every finding/bug pair near enough to
+    be considered, with its evidence, including the rejected ones.
+    """
 
     case_id: str
     status: CaseStatus = "ok"
     error: str | None = None
     findings: list[Finding] = Field(default_factory=list)
     matches: list[Match] = Field(default_factory=list)
+    location_matches: list[Match] = Field(default_factory=list)
+    candidates: list[Match] = Field(default_factory=list)
 
 
 class LLMCall(BaseModel):

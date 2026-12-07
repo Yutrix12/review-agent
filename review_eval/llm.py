@@ -26,7 +26,7 @@ from review_eval.models import LLMCall
 class LLMSettings:
     host: str = "http://localhost:11434"
     model: str = "qwen3:8b"
-    think: bool = False
+    think: bool | None = False  # None: don't send the option (models without a thinking mode)
     temperature: float = 0.0
     num_ctx: int = 8192
     num_predict: int = 2048

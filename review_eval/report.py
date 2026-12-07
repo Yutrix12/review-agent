@@ -9,8 +9,8 @@ from typing import Any
 from pydantic import BaseModel
 
 from review_eval.fixcheck import FixSummary
-from review_eval.metrics import PRF, Metrics
-from review_eval.models import Case, CaseResult, LLMCall
+from review_eval.metrics import PRF, Metrics, cohen_kappa
+from review_eval.models import Case, CaseResult, LLMCall, MatchEvidence
 from review_eval.pipeline import SYSTEM_LABELS, SYSTEM_STAGES
 
 
@@ -38,6 +38,9 @@ class ReportData(BaseModel):
     verifier: dict[str, Any]
     missed: dict[str, list[dict[str, str]]]
     adjusted_precision: dict[str, dict[str, Any]] = {}
+    location_metrics: dict[str, Metrics] = {}
+    evidence: dict[str, Any] = {}
+    judge_agreement: dict[str, Any] = {}
 
 
 def system_costs(
@@ -93,6 +96,74 @@ def missed_bugs(cases: list[Case], results: list[CaseResult]) -> list[dict[str, 
     return out
 
 
+def _unique_candidates(scored: dict[str, list[CaseResult]]) -> dict[tuple[Any, ...], dict[str, Any]]:
+    """Every finding/bug pair that was near enough to be considered, once, across systems."""
+    out: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for results in scored.values():
+        for r in results:
+            for c in r.candidates:
+                f = r.findings[c.finding_index]
+                key = (r.case_id, c.issue_index, f.file, f.line_start, f.line_end, " ".join(f.explanation.split()))
+                if key not in out and c.evidence is not None:
+                    out[key] = {"case": r.case_id, "lines": f"{f.line_start}-{f.line_end}",
+                                "by": f.source, "explanation": f.explanation, "evidence": c.evidence}
+    return out
+
+
+def match_evidence_summary(scored: dict[str, list[CaseResult]]) -> dict[str, Any]:
+    """Per system: what established each strict match, and what the location rule credited
+    that the strict rule did not. Plus the list of distinct near pairs and their verdicts."""
+    per_system: dict[str, dict[str, int]] = {}
+    for name, results in scored.items():
+        by_source: Counter[str] = Counter()
+        rejected = unresolved = 0
+        for r in results:
+            strict = {(m.finding_index, m.issue_index) for m in r.matches}
+            for m in r.matches:
+                by_source[m.evidence.source if m.evidence else "none"] += 1
+            ev = {(c.finding_index, c.issue_index): c.evidence for c in r.candidates}
+            for m in r.location_matches:
+                if (m.finding_index, m.issue_index) in strict:
+                    continue
+                e = ev.get((m.finding_index, m.issue_index))
+                if e is None or e.verdict == "unknown":
+                    unresolved += 1
+                else:
+                    rejected += 1
+        per_system[name] = {"label": by_source["label"], "test": by_source["test"], "judge": by_source["judge"],
+                            "location_rejected": rejected, "location_unresolved": unresolved}
+    pairs = sorted(_unique_candidates(scored).values(), key=lambda x: (x["case"], x["lines"]))
+    rows = []
+    for p in pairs:
+        pe: MatchEvidence = p["evidence"]
+        rows.append({"case": p["case"], "lines": p["lines"], "by": p["by"], "explanation": p["explanation"],
+                     "verdict": pe.verdict, "decided_by": pe.source, "reason": pe.reason,
+                     "judge_verdict": pe.judge_verdict, "judge_reason": pe.judge_reason,
+                     "test_fixed": pe.test_fixed})
+    return {"per_system": per_system, "pairs": rows}
+
+
+def judge_agreement(scored: dict[str, list[CaseResult]]) -> dict[str, Any]:
+    """How well the judge, and the single-fix test, agree with the stored labels."""
+    evs: list[MatchEvidence] = [p["evidence"] for p in _unique_candidates(scored).values()]
+    labelled = [e for e in evs if e.source == "label"]
+    judged = [e for e in labelled if e.judge_verdict not in (None, "unknown")]
+    confusion: Counter[str] = Counter(f"{e.verdict}|{e.judge_verdict}" for e in judged)
+    binary = [(e.verdict == "same", e.judge_verdict == "same") for e in judged]
+    tested = [e for e in labelled if e.test_fixed]
+    return {
+        "pairs": len(evs),
+        "labelled": len(labelled),
+        "judged_and_labelled": len(judged),
+        "agree_same_vs_not": sum(a == b for a, b in binary),
+        "kappa": cohen_kappa(binary),
+        "confusion": dict(confusion),
+        "test_fixed": len(tested),
+        "test_fixed_label_same": sum(1 for e in tested if e.verdict == "same"),
+        "unlabelled_decided_by_judge": sum(1 for e in evs if e.source == "judge"),
+    }
+
+
 
 def pct(x: float | None) -> str:
     return "n/a" if x is None else f"{100 * x:.0f}%"
@@ -131,6 +202,45 @@ def accuracy_rows(data: ReportData) -> list[list[str]]:
 
 ACCURACY_HEADER = ["System", "TP", "FP", "Missed", "Precision (95% CI)", "Recall (95% CI)", "F1",
                    "Clean cases flagged", "Errors"]
+
+
+def strict_vs_location_rows(data: ReportData) -> list[list[str]]:
+    rows = []
+    for s in data.systems:
+        m, lm = data.metrics[s].overall, data.location_metrics.get(s)
+        e = data.evidence.get("per_system", {}).get(s, {})
+        loc = lm.overall if lm else PRF()
+        rows.append([SYSTEM_LABELS[s], str(m.tp), str(loc.tp), pct(m.recall), pct(loc.recall),
+                     pct(m.precision), pct(loc.precision),
+                     f"{e.get('label', 0)} / {e.get('test', 0)} / {e.get('judge', 0)}",
+                     str(e.get("location_rejected", 0)), str(e.get("location_unresolved", 0))])
+    return rows
+
+
+STRICT_HEADER = ["System", "TP strict", "TP location-only", "Recall strict", "Recall location-only",
+                 "Precision strict", "Precision location-only", "Strict TPs by label / test / judge",
+                 "Location matches rejected", "Unresolved"]
+
+
+def agreement_lines(data: ReportData) -> list[str]:
+    a = data.judge_agreement
+    if not a:
+        return []
+    kappa = "n/a" if a["kappa"] is None else f"{a['kappa']:.2f}"
+    trust = ("too few labelled pairs to tell" if a["judged_and_labelled"] < 10
+             else "can be used for unlabelled pairs" if a["kappa"] is not None and a["kappa"] >= 0.6
+             else "NOT reliable: unlabelled pairs it decides should be labelled before quoting these numbers")
+    conf = ", ".join(f"label {k.split('|')[0]} / judge {k.split('|')[1]}: {n}"
+                     for k, n in sorted(a["confusion"].items())) or "none"
+    return [
+        f"- Distinct finding/bug pairs near a known bug: {a['pairs']}. Labelled: {a['labelled']}. "
+        f"Decided by the judge alone (no label): {a['unlabelled_decided_by_judge']}.",
+        f"- Judge vs labels on {a['judged_and_labelled']} labelled pairs (same vs not same): agree on "
+        f"{a['agree_same_vs_not']}, Cohen's kappa {kappa}. Judge {trust}.",
+        f"- Breakdown: {conf}.",
+        f"- Single-fix test: {a['test_fixed']} labelled pairs had a fix that made the tests pass; "
+        f"the label says \"same\" for {a['test_fixed_label_same']} of them.",
+    ]
 
 
 def dataset_rows(data: ReportData) -> list[list[str]]:
@@ -202,7 +312,11 @@ def render_markdown(data: ReportData) -> str:
         "## How to read this",
         "",
         "- A finding counts as a true positive (TP) if it is in the right file, within "
-        f"±{m['line_tolerance']} lines of a known bug, with a compatible category. Each bug can be matched once.",
+        f"±{m['line_tolerance']} lines of a known bug, AND it is shown to describe that bug: a stored label says "
+        "so, or its own fix alone makes the program's tests pass, or the judge model says so after comparing it "
+        "with the bug's description. Each bug can be matched once.",
+        "- The old location-only rule (right place and a compatible category, whatever the finding says) is "
+        "shown next to it for comparison. It credits findings that point at the bug but describe something else.",
         "- Every other finding is a false positive (FP), including findings on clean cases. Some FPs may be real "
         "issues nobody labelled; they are listed in `unmatched_<system>.csv` for review.",
         "- The ranges in brackets are 95% confidence intervals. With this few bugs they are wide: treat "
@@ -220,6 +334,25 @@ def render_markdown(data: ReportData) -> str:
                 _md_table(["System", "Labelled real", "Labelled", "Unmatched", "Adjusted precision"],
                           [[SYSTEM_LABELS[s], str(v["real"]), str(v["labelled"]), str(v["unmatched"]),
                             pct(v["precision"])] for s, v in data.adjusted_precision.items()]), ""]
+    if data.location_metrics:
+        out += ["## Strict vs location-only scoring", "",
+                _md_table(STRICT_HEADER, strict_vs_location_rows(data)), ""]
+    sc = m.get("scoring") or {}
+    judge = sc.get("judge")
+    out += ["## How far the scoring can be trusted", "",
+            f"- Labels on file: {sc.get('labels', 0)}. Judge: "
+            + (f"`{judge['model']}`, prompt {judge['prompt_sha256'][:12]}." if judge else "none.")]
+    out += agreement_lines(data) + [""]
+    pairs = data.evidence.get("pairs", [])
+    if pairs:
+        out += ["<details><summary>Every finding/bug pair near a known bug, with its verdict "
+                f"({len(pairs)})</summary>", "",
+                _md_table(["Case", "Lines", "Finding by", "Verdict", "Decided by", "Judge", "Fix passes tests",
+                           "Why", "Finding"],
+                          [[p["case"], p["lines"], p["by"], p["verdict"], p["decided_by"],
+                            str(p["judge_verdict"]), {True: "yes", False: "no", None: "-"}[p["test_fixed"]],
+                            p["reason"], p["explanation"][:160]] for p in pairs]),
+                "", "</details>", ""]
     out += [
         "## By dataset", "",
         _md_table(["System", "Dataset", "TP", "FP", "Missed", "Precision (95% CI)", "Recall (95% CI)", "F1"],
@@ -370,7 +503,14 @@ def render_html(data: ReportData) -> str:
         _ci_chart(data, "precision", "Precision: share of findings that are known bugs",
                   "Dot = estimate, line = 95% CI. Unlabelled real issues count against precision."),
         "</div>",
-        "<h2>Accuracy</h2>", _html_table(ACCURACY_HEADER, accuracy_rows(data)),
+        "<h2>Accuracy</h2>",
+        '<p class="note">A finding counts only if it is near a known bug and is shown (by a label, its fix '
+        "passing the tests, or the judge) to describe that bug.</p>",
+        _html_table(ACCURACY_HEADER, accuracy_rows(data)),
+        "<h2>Strict vs location-only scoring</h2>",
+        _html_table(STRICT_HEADER, strict_vs_location_rows(data)),
+        "<h2>How far the scoring can be trusted</h2>",
+        "<ul>" + "".join(f"<li>{_esc(line[2:])}</li>" for line in agreement_lines(data)) + "</ul>",
         "<h2>By dataset</h2>",
         _html_table(["System", "Dataset", "TP", "FP", "Missed", "Precision (95% CI)", "Recall (95% CI)", "F1"],
                     dataset_rows(data)),

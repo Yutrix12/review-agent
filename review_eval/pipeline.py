@@ -10,6 +10,9 @@ Systems compared (all scored the same way):
 Within every system, findings that point at the same place with a compatible category
 are merged first (see matching.dedupe), so no system is penalised for repeating itself
 and the pipeline gets no special treatment.
+
+Scoring uses the strict rule (near the bug and shown to describe it, see matching.py and
+evidence.py) and also records the old location-only rule for comparison.
 """
 
 from __future__ import annotations
@@ -19,8 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from review_eval.llm import OllamaClient
-from review_eval.matching import dedupe, match_findings
-from review_eval.models import Case, CaseResult, Finding
+from review_eval.matching import dedupe, match_findings, match_strict
+from review_eval.models import Case, CaseResult, Finding, MatchEvidence
 from review_eval.prompts import Prompt
 from review_eval.reviewer import review
 from review_eval.verifier import verify
@@ -86,10 +89,28 @@ def run_llm_stages(
         )
 
 
+# (case, issue_index, finding) -> evidence; evidence.EvidenceResolver is the real one.
+Resolver = Callable[[Case, int, Finding], MatchEvidence]
+
+
+def _no_evidence(case: Case, issue_index: int, finding: Finding) -> MatchEvidence:
+    return MatchEvidence(source="none", verdict="unknown", reason="scored without evidence")
+
+
+def _bind(resolve: Resolver, case: Case, findings: list[Finding]) -> Callable[[int, int], MatchEvidence]:
+    def evidence(finding_index: int, issue_index: int) -> MatchEvidence:
+        return resolve(case, issue_index, findings[finding_index])
+    return evidence
+
+
 def score(
-    cases: list[Case], raw: RawResults, line_tolerance: int
+    cases: list[Case], raw: RawResults, line_tolerance: int, resolver: Resolver | None = None
 ) -> dict[str, list[CaseResult]]:
-    """Dedupe, combine and match. Returns CaseResults per system present in `raw`."""
+    """Dedupe, combine and match. Returns CaseResults per system present in `raw`.
+
+    Without a resolver no pair can be shown to describe its bug, so strict matches are
+    empty; that is only useful when the matches themselves are not needed."""
+    resolve = resolver or _no_evidence
     systems = dict(raw.findings)
     if "linters" in systems and "llm_verified" in systems:
         systems["pipeline"] = {
@@ -104,13 +125,18 @@ def score(
         for case in cases:
             error = raw.errors.get(name, {}).get(case.id)
             findings = dedupe(systems[name].get(case.id, []), line_tolerance)
+            matches, candidates = match_strict(
+                findings, case.expected_issues, _bind(resolve, case, findings), line_tolerance
+            )
             results.append(
                 CaseResult(
                     case_id=case.id,
                     status="error" if error else "ok",
                     error=error,
                     findings=findings,
-                    matches=match_findings(findings, case.expected_issues, line_tolerance),
+                    matches=matches,
+                    location_matches=match_findings(findings, case.expected_issues, line_tolerance),
+                    candidates=candidates,
                 )
             )
         scored[name] = results

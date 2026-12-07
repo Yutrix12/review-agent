@@ -80,12 +80,13 @@ def prf(tp: int, fp: int, fn: int) -> PRF:
     )
 
 
-def _count(pairs: Iterable[tuple[Case, CaseResult]]) -> tuple[PRF, dict[str, PRF]]:
+def _count(pairs: Iterable[tuple[Case, CaseResult]], location: bool = False) -> tuple[PRF, dict[str, PRF]]:
     tp = fp = fn = 0
     by_cat: dict[str, Counter[str]] = {}
     for case, result in pairs:
-        matched_findings = {m.finding_index for m in result.matches}
-        matched_issues = {m.issue_index for m in result.matches}
+        chosen = result.location_matches if location else result.matches
+        matched_findings = {m.finding_index for m in chosen}
+        matched_issues = {m.issue_index for m in chosen}
         for idx, issue in enumerate(case.expected_issues):
             key = "tp" if idx in matched_issues else "fn"
             by_cat.setdefault(issue.category.value, Counter())[key] += 1
@@ -99,13 +100,14 @@ def _count(pairs: Iterable[tuple[Case, CaseResult]]) -> tuple[PRF, dict[str, PRF
     return prf(tp, fp, fn), per_category
 
 
-def compute_metrics(cases: list[Case], results: list[CaseResult]) -> Metrics:
+def compute_metrics(cases: list[Case], results: list[CaseResult], location: bool = False) -> Metrics:
+    """Strict-rule metrics, or with location=True the old location-only rule."""
     by_id = {c.id: c for c in cases}
     pairs = [(by_id[r.case_id], r) for r in results]
     scored = [(c, r) for c, r in pairs if r.status == "ok"]
-    overall, per_category = _count(scored)
+    overall, per_category = _count(scored, location)
     per_dataset: dict[str, PRF] = {
-        str(ds): _count([(c, r) for c, r in scored if c.dataset == ds])[0]
+        str(ds): _count([(c, r) for c, r in scored if c.dataset == ds], location)[0]
         for ds in sorted({c.dataset for c, _ in scored})
     }
     clean = [(c, r) for c, r in scored if c.is_clean]
@@ -120,3 +122,17 @@ def compute_metrics(cases: list[Case], results: list[CaseResult]) -> Metrics:
         clean_cases_flagged=sum(1 for _, r in clean if r.findings),
         findings_on_clean_cases=sum(len(r.findings) for _, r in clean),
     )
+
+
+def cohen_kappa(pairs: list[tuple[bool, bool]]) -> float | None:
+    """Cohen's kappa for two raters' yes/no calls on the same items; None if undefined."""
+    n = len(pairs)
+    if n == 0:
+        return None
+    observed = sum(a == b for a, b in pairs) / n
+    pa = sum(a for a, _ in pairs) / n
+    pb = sum(b for _, b in pairs) / n
+    expected = pa * pb + (1 - pa) * (1 - pb)
+    if expected == 1:
+        return None  # both raters gave one answer to everything: agreement can't be told from chance
+    return (observed - expected) / (1 - expected)
