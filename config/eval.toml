@@ -1,0 +1,23 @@
+# Settings for run_eval.py. Command-line flags override the ones they name.
+
+[llm]
+host = "http://localhost:11434"
+model = "qwen3:8b"
+think = false           # qwen3 "thinking" mode; off by default (it multiplies output tokens)
+temperature = 0.0
+num_ctx = 8192          # set explicitly: Ollama silently truncates prompts longer than its context window
+num_predict = 2048      # max output tokens per call
+timeout_s = 300
+
+[scoring]
+line_tolerance = 3      # a finding matches a bug within +/- this many lines
+evidence_window = 5     # verifier's quote must appear within +/- this many lines of the finding
+
+[fixcheck]
+per_test_timeout_s = 5
+per_program_timeout_s = 90
+
+[cost]
+# Local model: no per-token price. Fill these in if an API model is added later.
+input_usd_per_mtok = 0.0
+output_usd_per_mtok = 0.0

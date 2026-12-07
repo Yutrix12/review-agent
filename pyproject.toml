@@ -1,0 +1,33 @@
+[project]
+name = "review-eval"
+version = "0.1.0"
+description = "Proof of concept: measure an AI code review pipeline against bugs with known locations."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "ollama>=0.5,<1",
+    "pytest>=9,<10",
+    "pytest-timeout>=2.3,<3",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+    "bandit==1.9.4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["datasets", "runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "I"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+exclude = ["datasets/", "runs/"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/build_quixbugs_labels.py" = ["E501"]  # the hand-written label table

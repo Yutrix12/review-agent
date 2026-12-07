@@ -1,0 +1,9 @@
+# Exact versions this proof of concept was run with (Python 3.11.9, Windows 11).
+pydantic==2.14.4
+ollama==0.6.5
+httpx==0.29.0
+pytest==9.2.0
+pytest-timeout==2.4.0
+ruff==0.17.6
+mypy==2.4.1
+bandit==1.9.4
